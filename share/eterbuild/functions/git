@@ -142,7 +142,9 @@ set_girar_host()
 git_commit_ignore_nothing()
 {
         git commit "$@" && return
-        git commit "$@" 2>&1 | grep "nothing to commit" && return 0
+        # "no changes added to commit": nothing staged while other files are modified
+        # (rpmrb has already changed the spec when rpmgs reimports an unchanged source)
+        git commit "$@" 2>&1 | grep -E "nothing to commit|no changes added to commit" && return 0
         return 1
 }
 
