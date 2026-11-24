@@ -31,6 +31,17 @@ MENV=SS      # for Sisyphus
 | `rpmbsh [spec]` | Build package in hasher (isolated environment) |
 | `rpmbph -b <branch> [spec]` | Backport package to another branch |
 
+To sign a kernel module template for a new flavour, run the following from
+the directory containing `kernel-modules-NAME.spec`:
+
+```bash
+rpmbs -B -t -K 7.3
+```
+
+This calls `km-create-tag` on its standard `template/NAME/DISTRIBUTION` branch
+and uses the architecture settings from the template. Use `-b` to select the
+distribution and `-f` to replace an existing tag. Omit `-B` for interactive signing.
+
 ### Source management
 
 | Command | Description |

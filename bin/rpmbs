@@ -37,9 +37,10 @@ PREPARETASK=
 TASKNUMBER=
 BATCHSIGN=
 CACHEGPGKEY=
+KERNEL_FLAVOUR=
 
 #############################
-Usage="Usage: $name [GIRAR] [-b REPONAME] [-p POCKET] [-s|-t|-u|-a|-A|-c] [-o -z -n -p --nodeps] [-k [TARGETDIR]] [spec or src.rpm]..."
+Usage="Usage: $name [GIRAR] [-b REPONAME] [-p POCKET] [-s|-t [-K FLAVOUR]|-u|-a|-A|-c] [-o -z -n -p --nodeps] [-k [TARGETDIR]] [spec or src.rpm]..."
 function mygetopts()
 {
 name=${0##*/}
@@ -72,6 +73,7 @@ phelp()
 	echog "   -B           batch sign mode (for scripts without tty)"
 	echog "   -G           cache GPG key passphrase in agent (run before -B)"
 	echog "   -t           set tag with sign"
+	echog "   -K FLAVOUR   with -t, sign a kernel module template using km-create-tag"
 	echog "   -T           set tag"
 	echog "   -n           do not check with sisyphus_check before upload"
 	echog "   -o           create nosrc.rpm package"
@@ -80,7 +82,7 @@ phelp()
 #	echog " -d - remove package(s) from SRPMS and Incoming"
 }
 
-while getopts :hfFstTcudenop:a:Ab:wzBGS opt; do
+while getopts :hfFstTcudenop:a:Ab:wzBGSK: opt; do
     case $opt in
     h) phelp; exit 0;;
     s) SIGN=1 ;;
@@ -88,6 +90,8 @@ while getopts :hfFstTcudenop:a:Ab:wzBGS opt; do
     G) CACHEGPGKEY=1 ;;
     S) UPLOADSRPM=1 ;;
     t) SIGNTAG=1 ;;
+    K) KERNEL_FLAVOUR=$OPTARG ;;
+    :) fatal "Option -$OPTARG requires an argument" ;;
     T) SETTAG=1 ;;
     f) FORCE="-f" ;;
     F) FORCE="-f" ; RUNTASK=1 ;;
@@ -264,6 +268,10 @@ parse_cmd_pre_spec "$@"
 # quotes brokes option handling
 mygetopts $LISTARGS
 
+if [ -n "$KERNEL_FLAVOUR" ] && { [ -z "$SIGNTAG" ] || [ -n "$SETTAG$SIGN" ]; }; then
+	fatal "-K requires signed tag mode (-t)"
+fi
+
 prepare_rpmdir
 
 #############################
@@ -313,17 +321,27 @@ EOFWRAPPER
 		echo
 		exit 1
 	fi
-	# set gpg.program globally for this session (GIT_CONFIG_* may not work with gear-create-tag)
-	git config --global gpg.program "$GPG2_WRAPPER"
-	RESTORE_GPG_PROGRAM=1
-	trap "rm -f '$GPG2_WRAPPER'; [ -n \"\$RESTORE_GPG_PROGRAM\" ] && git config --global --unset gpg.program" EXIT
+	# Pass the wrapper to git commands launched by gear without changing user config.
+	export "GIT_CONFIG_KEY_${GIT_CONFIG_COUNT:-0}=gpg.program"
+	export "GIT_CONFIG_VALUE_${GIT_CONFIG_COUNT:-0}=$GPG2_WRAPPER"
+	export GIT_CONFIG_COUNT=$((${GIT_CONFIG_COUNT:-0} + 1))
 fi
 
 # convert dirs to specs before use
 LISTNAMES=$(repodirs_to_specs $LISTNAMES)
 
 if [ -n "$SIGNTAG$SETTAG" ] ; then
+	[ -z "$KERNEL_FLAVOUR" ] || [ -n "$LISTNAMES" ] || fatal "Kernel module template spec not found"
 	for ln in $LISTNAMES ; do
+		if [ -n "$KERNEL_FLAVOUR" ]; then
+			module=${ln##*/}
+			case "$module" in
+				kernel-modules-?*.spec) module=${module#kernel-modules-}; module=${module%.spec} ;;
+				*) fatal "Expected a kernel-modules-NAME.spec template: $ln" ;;
+			esac
+			(cd "$(dirname "$ln")" && km-create-tag $FORCE -d "${BINARYREPO:-sisyphus}" -k "$KERNEL_FLAVOUR" "$module") || exit 1
+			continue
+		fi
 		if set_usebranch ; then
 			checkout_usebranch || fatal
 		fi
