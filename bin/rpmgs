@@ -580,6 +580,124 @@ source_postupdate_hook()
 	fi
 }
 
+# Remove prebuilt binaries from vendored files in DIR... (paths are relative to the current dir).
+# Binaries are detected by content (ELF, PE, Mach-O, ar, COFF objects, Java class,
+# WebAssembly, LLVM bitcode, PDB) and by name for formats without magic (.jar, .pyc).
+# KEEPFILE lists shell patterns of paths to keep (one per line, # comments allowed),
+# f.i. vendor/foo/testdata/* or *.wasm.
+# Entries of removed files are dropped from .cargo-checksum.json of their crates.
+# Sets STRIPPED_BINARIES to the number of removed files.
+strip_vendored_binaries()
+{
+	local KEEPFILE="$1"
+	shift
+	local res
+
+	which python3 >/dev/null 2>/dev/null || fatal "python3 is required to remove prebuilt binaries from vendored files"
+	info "Removing prebuilt binaries from $* ..."
+	[ -s "$KEEPFILE" ] && info "Detected $KEEPFILE, keeping binaries matched by: $(grep -v '^[[:space:]]*#' "$KEEPFILE" | xargs echo)"
+	res="$(python3 - "$KEEPFILE" "$@" <<'EOF'
+import fnmatch, json, os, struct, sys
+
+keepfile = sys.argv[1]
+keep = []
+if os.path.isfile(keepfile):
+    for line in open(keepfile):
+        line = line.strip()
+        if line and not line.startswith('#'):
+            keep.append(line.rstrip('/'))
+
+def kept(rel):
+    for p in keep:
+        if fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, p + '/*'):
+            return True
+    return False
+
+COFF_MACHINES = (0x14c, 0x8664, 0xaa64, 0x1c0, 0x1c4, 0x200, 0xa641)
+
+def binary_type(path):
+    name = path.lower()
+    if name.endswith(('.pyc', '.pyo')):
+        return 'Python bytecode'
+    if name.endswith(('.jar', '.war', '.aar')):
+        return 'Java archive'
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(64)
+            if head[:2] == b'MZ' and len(head) >= 64:
+                off = struct.unpack('<I', head[60:64])[0]
+                f.seek(off)
+                if f.read(4) == b'PE\0\0':
+                    return 'PE executable'
+    except OSError:
+        return None
+    if head[:4] == b'\x7fELF':
+        return 'ELF'
+    if head[:8] in (b'!<arch>\n', b'!<thin>\n'):
+        return 'ar archive'
+    if head[:4] in (b'\xfe\xed\xfa\xce', b'\xfe\xed\xfa\xcf', b'\xce\xfa\xed\xfe', b'\xcf\xfa\xed\xfe'):
+        return 'Mach-O'
+    if head[:4] == b'\xca\xfe\xba\xbe':
+        return 'Mach-O universal or Java class'
+    if head[:4] == b'\0asm':
+        return 'WebAssembly'
+    if head[:4] in (b'BC\xc0\xde', b'\xde\xc0\x17\x0b'):
+        return 'LLVM bitcode'
+    if head.startswith(b'Microsoft C/C++ MSF '):
+        return 'PDB debug info'
+    if name.endswith(('.o', '.obj', '.syso', '.lib')) and len(head) >= 20:
+        if struct.unpack('<H', head[:2])[0] in COFF_MACHINES or head[:4] == b'\0\0\xff\xff':
+            return 'COFF object'
+    return None
+
+removed = []
+for top in sys.argv[2:]:
+    if os.path.isfile(top):
+        walk = [(os.path.dirname(top), [], [os.path.basename(top)])]
+    else:
+        walk = os.walk(top)
+    for root, dirs, files in walk:
+        dirs[:] = [d for d in dirs if d != '.git']
+        for fn in files:
+            path = os.path.normpath(os.path.join(root, fn))
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            btype = binary_type(path)
+            if not btype or kept(path):
+                continue
+            size = os.path.getsize(path)
+            os.unlink(path)
+            removed.append((path, size))
+            print('removed %s (%s, %d bytes)' % (path, btype, size), file=sys.stderr)
+
+# drop entries of the removed files from .cargo-checksum.json of their crates
+checksums = {}
+for path, size in removed:
+    d = os.path.dirname(path)
+    while d not in ('', '.', '/'):
+        cs = os.path.join(d, '.cargo-checksum.json')
+        if os.path.isfile(cs):
+            checksums.setdefault(cs, []).append(os.path.relpath(path, d))
+            break
+        d = os.path.dirname(d)
+for cs, rels in sorted(checksums.items()):
+    with open(cs) as f:
+        data = json.load(f)
+    files = data.get('files', {})
+    for rel in rels:
+        files.pop(rel.replace(os.sep, '/'), None)
+    with open(cs, 'w') as f:
+        json.dump(data, f, separators=(',', ':'))
+    print('fixed %s (%d entries dropped)' % (cs, len(rels)), file=sys.stderr)
+
+print(len(removed), sum(s for p, s in removed))
+EOF
+)" || fatal "Can't remove prebuilt binaries from vendored files"
+	STRIPPED_BINARIES="${res%% *}"
+	[ "$STRIPPED_BINARIES" = "0" ] && return
+	info "Removed $STRIPPED_BINARIES prebuilt binaries ($(LC_ALL=C numfmt --to=iec-i "${res##* }")B), list them in .gear/predownloaded-keep-binaries to keep"
+}
+
 # FIXME: run only for predownload, not for every source
 # param: development, production
 update_predownloaded()
@@ -724,16 +842,8 @@ update_predownloaded()
 			$RUNHOOK $RGD/.gear/predownloaded-postinstall-hook $MODE $VERSION
 		fi
 
-		# TODO: can't just remove binaries (it is checked)
-		info "Check news about windows target: https://github.com/rust-lang/cargo/issues/6179"
-		#find vendor -name "*.a" -type f -delete -print
-		#find vendor -name "*.so" -type f -delete -print
-		#find vendor -name "*.dll" -type f -delete -print
-
-		# can remove binaries from definitely unused packages
-		rm -rv vendor/winapi-*-pc-windows-gnu/lib/{*.lib,*.a}
-		rm -rv vendor/windows*/lib/{*.lib,*.a}
-
+		# prebuilt binaries are removed by strip_vendored_binaries below
+		# (with .cargo-checksum.json fixed), see also https://github.com/rust-lang/cargo/issues/6179
 		HAS_CARGO=1
 		KEEP_DIRS="$KEEP_DIRS vendor Cargo.toml config.toml"
 	fi
@@ -765,9 +875,6 @@ update_predownloaded()
 		fi
 
 		cd - >/dev/null || exit
-
-		# can remove binaries from definitely unused packages
-		rm -rv vendor/winapi-*-pc-windows-gnu/lib/*.a
 
 		HAS_CARGO=1
 		KEEP_DIRS="$KEEP_DIRS vendor Cargo.lock config.toml"
@@ -1017,17 +1124,6 @@ update_predownloaded()
 
 	# Final cleanup: remove source files, keep only vendored directories
 	if [ -n "$KEEP_DIRS" ] ; then
-		# Remove binaries from vendored directories (skip cargo — it checks integrity)
-		if [ -z "$HAS_CARGO" ] ; then
-			info "Removing binaries from vendored directories ..."
-			for i in $KEEP_DIRS ; do
-				[ -d "$i" ] || continue
-				find "$i" -name "*.a" -type f -delete -print
-				find "$i" -name "*.so" -type f -delete -print
-				find "$i" -name "*.dll" -type f -delete -print
-			done
-		fi
-
 		info "Cleaning up, keeping:$KEEP_DIRS ..."
 		local grep_args=""
 		for i in $KEEP_DIRS ; do
@@ -1042,6 +1138,10 @@ update_predownloaded()
 
 	# some modules contains own .git
 	find -type d -name ".git" -print -exec rm -rvf "{}" \;
+
+	# all vendored content is here now (after postinstall hooks and the cleanup)
+	strip_vendored_binaries "$RGD/.gear/predownloaded-keep-binaries" .
+	[ "$STRIPPED_BINARIES" = "0" ] || COMMITMSG="$COMMITMSG, removed $STRIPPED_BINARIES prebuilt binaries"
 	popd || exit
 
 	docmd git add -f $PSM
