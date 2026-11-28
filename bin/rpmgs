@@ -586,6 +586,10 @@ source_postupdate_hook()
 # KEEPFILE lists shell patterns of paths to keep (one per line, # comments allowed),
 # f.i. vendor/foo/testdata/* or *.wasm.
 # Entries of removed files are dropped from .cargo-checksum.json of their crates.
+# Ruby gems (*.gem) are checked inside: a gem with binaries in its data.tar.gz is
+# repacked without them (checksums.yaml.gz is regenerated, signatures are dropped);
+# to keep a binary in a gem use the gem path with the path in it, f.i.
+# vendor/cache/foo-1.0.gem/lib/foo.jar or vendor/cache/foo-*.gem/*.
 # Sets STRIPPED_BINARIES to the number of removed files.
 strip_vendored_binaries()
 {
@@ -597,7 +601,7 @@ strip_vendored_binaries()
 	info "Removing prebuilt binaries from $* ..."
 	[ -s "$KEEPFILE" ] && info "Detected $KEEPFILE, keeping binaries matched by: $(grep -v '^[[:space:]]*#' "$KEEPFILE" | xargs echo)"
 	res="$(python3 - "$KEEPFILE" "$@" <<'EOF'
-import fnmatch, json, os, struct, sys
+import fnmatch, gzip, hashlib, io, json, os, struct, sys, tarfile
 
 keepfile = sys.argv[1]
 keep = []
@@ -615,22 +619,19 @@ def kept(rel):
 
 COFF_MACHINES = (0x14c, 0x8664, 0xaa64, 0x1c0, 0x1c4, 0x200, 0xa641)
 
-def binary_type(path):
-    name = path.lower()
+# f is a seekable binary file object with the content of the file name
+def content_type(name, f):
+    name = name.lower()
     if name.endswith(('.pyc', '.pyo')):
         return 'Python bytecode'
     if name.endswith(('.jar', '.war', '.aar')):
         return 'Java archive'
-    try:
-        with open(path, 'rb') as f:
-            head = f.read(64)
-            if head[:2] == b'MZ' and len(head) >= 64:
-                off = struct.unpack('<I', head[60:64])[0]
-                f.seek(off)
-                if f.read(4) == b'PE\0\0':
-                    return 'PE executable'
-    except OSError:
-        return None
+    head = f.read(64)
+    if head[:2] == b'MZ' and len(head) >= 64:
+        off = struct.unpack('<I', head[60:64])[0]
+        f.seek(off)
+        if f.read(4) == b'PE\0\0':
+            return 'PE executable'
     if head[:4] == b'\x7fELF':
         return 'ELF'
     if head[:8] in (b'!<arch>\n', b'!<thin>\n'):
@@ -650,6 +651,79 @@ def binary_type(path):
             return 'COFF object'
     return None
 
+def binary_type(path):
+    try:
+        with open(path, 'rb') as f:
+            return content_type(path, f)
+    except OSError:
+        return None
+
+def open_gem(path):
+    try:
+        gem = tarfile.open(path, 'r:')
+    except (OSError, tarfile.TarError):
+        return None
+    names = gem.getnames()
+    if 'data.tar.gz' not in names or 'metadata.gz' not in names:
+        gem.close()
+        return None
+    return gem
+
+# repack the gem without the binaries in its data.tar.gz, return [(path, size)] of removed
+# or None if it is not a gem
+def strip_gem(path):
+    gem = open_gem(path)
+    if not gem:
+        return None
+    with gem:
+        members = [m for m in gem.getmembers() if m.isfile()]
+        blobs = dict((m.name, gem.extractfile(m).read()) for m in members)
+    found = []
+    with tarfile.open(fileobj=io.BytesIO(blobs['data.tar.gz']), mode='r:gz') as data:
+        for m in data.getmembers():
+            if not m.isfile():
+                continue
+            btype = content_type(m.name, data.extractfile(m))
+            inner = path + '/' + m.name
+            if btype and not kept(inner):
+                found.append((m.name, btype, m.size))
+        if not found:
+            return []
+        drop = set(n for n, t, s in found)
+        buf = io.BytesIO()
+        with gzip.GzipFile(filename='', mode='wb', fileobj=buf, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode='w', format=data.format) as out:
+                for m in data.getmembers():
+                    if m.name in drop:
+                        continue
+                    out.addfile(m, data.extractfile(m) if m.isfile() else None)
+    blobs['data.tar.gz'] = buf.getvalue()
+    # signatures are invalid now, checksums are regenerated with the same algorithms
+    algos = []
+    if 'checksums.yaml.gz' in blobs:
+        for line in gzip.decompress(blobs['checksums.yaml.gz']).decode('utf-8', 'replace').splitlines():
+            algo = line.strip().strip(':').strip('"\'')
+            if line[:1] not in (' ', '-', '') and algo.lower() in ('sha1', 'sha256', 'sha512'):
+                algos.append(algo)
+        sums = '---\n'
+        for algo in algos:
+            sums += '%s:\n' % algo
+            for n in ('metadata.gz', 'data.tar.gz'):
+                sums += '  %s: %s\n' % (n, hashlib.new(algo.lower(), blobs[n]).hexdigest())
+        blobs['checksums.yaml.gz'] = gzip.compress(sums.encode(), mtime=0)
+    tmp = path + '.tmp'
+    with tarfile.open(tmp, 'w', format=tarfile.USTAR_FORMAT) as out:
+        for m in members:
+            if m.name.endswith('.sig') or (m.name == 'checksums.yaml.gz' and not algos):
+                continue
+            m.size = len(blobs[m.name])
+            out.addfile(m, io.BytesIO(blobs[m.name]))
+    os.rename(tmp, path)
+    for n, btype, size in found:
+        print('removed %s/%s (%s, %d bytes)' % (path, n, btype, size), file=sys.stderr)
+    print('repacked %s without %d prebuilt binaries' % (path, len(found)), file=sys.stderr)
+    return [(path + '/' + n, size) for n, btype, size in found]
+
 removed = []
 for top in sys.argv[2:]:
     if os.path.isfile(top):
@@ -662,8 +736,14 @@ for top in sys.argv[2:]:
             path = os.path.normpath(os.path.join(root, fn))
             if os.path.islink(path) or not os.path.isfile(path):
                 continue
+            if kept(path):
+                continue
+            gem_removed = strip_gem(path) if fn.endswith('.gem') else None
+            if gem_removed is not None:
+                removed += gem_removed
+                continue
             btype = binary_type(path)
-            if not btype or kept(path):
+            if not btype:
                 continue
             size = os.path.getsize(path)
             os.unlink(path)
@@ -696,6 +776,64 @@ EOF
 	STRIPPED_BINARIES="${res%% *}"
 	[ "$STRIPPED_BINARIES" = "0" ] && return
 	info "Removed $STRIPPED_BINARIES prebuilt binaries ($(LC_ALL=C numfmt --to=iec-i "${res##* }")B), list them in .gear/predownloaded-keep-binaries to keep"
+}
+
+# Vendor the sources the cached gems in CACHEDIR build their extensions with
+# (there is no network in hasher):
+# crates for Cargo.lock of a gem go to OUTDIR/cargo (one dir for all gems),
+# modules for go.mod of a gem go to OUTDIR/go/GEM-VERSION/DIR/vendor (as DIR/vendor in the gem).
+bundler_vendor_gem_sources()
+{
+	local CACHEDIR="$1"
+	local OUTDIR="$2"
+	local WORKDIR="$OUTDIR/.gem-sources"
+	local gem name list i dir manifest
+	local manifests=''
+
+	for gem in "$CACHEDIR"/*.gem ; do
+		[ -s "$gem" ] || continue
+		# skip the files of the vendored sources and test data in the gem
+		list="$(tar -xOf "$gem" data.tar.gz 2>/dev/null | tar -tzf - 2>/dev/null | grep -vE '(^|/)(vendor|testdata)/')"
+		echo "$list" | grep -qE '(^|/)(Cargo\.lock|go\.mod)$' || continue
+		name="$(basename "$gem" .gem)"
+		mkdir -p "$WORKDIR/$name" || fatal
+		tar -xOf "$gem" data.tar.gz | tar -xzf - -C "$WORKDIR/$name" || fatal "Can't unpack $gem"
+
+		for i in $(echo "$list" | grep -E '(^|/)Cargo\.lock$') ; do
+			dir="$(dirname "$i")"
+			if [ -s "$WORKDIR/$name/$dir/Cargo.toml" ] ; then
+				# workspace (or package) root with its lock
+				manifests="$manifests $WORKDIR/$name/$dir/Cargo.toml"
+				continue
+			fi
+			# the lock is beside the gem root, the packages are in ext/*
+			for manifest in $(echo "$list" | grep -E '(^|/)Cargo\.toml$') ; do
+				[ "$dir" = "." ] || [ "${manifest#$dir/}" != "$manifest" ] || continue
+				cp "$WORKDIR/$name/$i" "$WORKDIR/$name/$(dirname "$manifest")/" || fatal
+				manifests="$manifests $WORKDIR/$name/$manifest"
+			done
+		done
+
+		for i in $(echo "$list" | grep -E '(^|/)go\.mod$') ; do
+			dir="$(dirname "$i")"
+			info "Vendoring go modules of $name/$dir ..."
+			( cd "$WORKDIR/$name/$dir" && GOWORK=off GOFLAGS=-mod=mod GOTOOLCHAIN=local docmd go mod vendor -o "$OUTDIR/go/$name/$dir/vendor" ) || fatal "Can't vendor go modules of $name/$dir"
+		done
+	done
+
+	if [ -n "$manifests" ] ; then
+		info "Vendoring crates of the gem extensions ..."
+		set -- $manifests
+		manifest="$1"
+		shift
+		local sync=''
+		for i in "$@" ; do
+			sync="$sync --sync $i"
+		done
+		showcmd cargo vendor --locked --manifest-path $manifest $sync "$OUTDIR/cargo"
+		a= cargo vendor --locked --manifest-path $manifest $sync "$OUTDIR/cargo" >/dev/null || fatal "Can't vendor crates of the gem extensions"
+	fi
+	rm -rf "$WORKDIR"
 }
 
 # FIXME: run only for predownload, not for every source
@@ -969,6 +1107,74 @@ update_predownloaded()
 		KEEP_DIRS="$KEEP_DIRS vendor"
 	fi
 	#### end of dotnet only part
+
+
+	#### bundler only part
+	# Gemfile.lock may be in predownloaded dir or in its subdir
+	local gem_dir=''
+	if [ -e "$RGD/.gear/predownloaded-skip-bundler" ] ; then
+		# explicit switch: no bundle cache for this package
+		info "Detected .gear/predownloaded-skip-bundler, skipping bundle cache"
+	elif [ -s "./Gemfile" ] && [ -s "./Gemfile.lock" ] ; then
+		gem_dir="."
+	else
+		for i in */Gemfile.lock ; do
+			[ -s "$i" ] && [ -s "$(dirname "$i")/Gemfile" ] || continue
+			gem_dir="$(dirname "$i")"
+			break
+		done
+	fi
+	if [ -n "$gem_dir" ] ; then
+		local COMMITMSG=''
+		local WITHOUT=''
+		# gems go to vendor/cache, crates and go modules for gem extensions to vendor/cargo and vendor/go
+		local BUNDLERDIR="$PWD/.rpmgs-bundler"
+
+		echo " $KEEP_DIRS " | grep -q " vendor " && fatal "vendor dir is already used by other vendoring, use .gear/predownloaded-skip-bundler"
+
+		# only the ruby platform gems (with the extension sources) are cached,
+		# so the lock has to have the ruby platform
+		awk '/^PLATFORMS$/{p=1;next} p&&!/^ /{p=0} p{print $1}' "$gem_dir/Gemfile.lock" | grep -qx "ruby" || fatal "$gem_dir/Gemfile.lock has no ruby in PLATFORMS, add it with bundle lock --add-platform ruby (in a patch)"
+		grep -q "^CHECKSUMS$" "$gem_dir/Gemfile.lock" && warning "$gem_dir/Gemfile.lock has CHECKSUMS, the gems repacked without prebuilt binaries will not match them"
+
+		if [ "$MODE" = "production" ] ; then
+			WITHOUT="development:test"
+			# f.i. development:test:coverage:omnibus
+			if [ -s $RGD/.gear/predownloaded-bundler-without ] ; then
+				WITHOUT="$(cat $RGD/.gear/predownloaded-bundler-without | xargs echo | tr ' ' ':')"
+				info "Detected .gear/predownloaded-bundler-without: $WITHOUT"
+			fi
+		fi
+
+		info "Detected $gem_dir/Gemfile.lock install hook, running bundle cache without '$WITHOUT' ..."
+		rm -rf "$BUNDLERDIR"
+		mkdir -p "$BUNDLERDIR/vendor" || fatal
+		( cd "$gem_dir" || exit
+		  # do not touch the lock, take the ruby platform gems only, use the bundler we have
+		  export BUNDLE_IGNORE_CONFIG=true BUNDLE_APP_CONFIG="$BUNDLERDIR/config" BUNDLE_PATH="$BUNDLERDIR/path" \
+			BUNDLE_CACHE_PATH="$BUNDLERDIR/vendor/cache" BUNDLE_CACHE_ALL=true \
+			BUNDLE_FROZEN=true BUNDLE_FORCE_RUBY_PLATFORM=true BUNDLE_VERSION=system
+		  [ -n "$WITHOUT" ] && export BUNDLE_WITHOUT="$WITHOUT"
+		  docmd bundle cache --no-install
+		) || fatal "Can't cache gems with bundle cache"
+		bundler_vendor_gem_sources "$BUNDLERDIR/vendor/cache" "$BUNDLERDIR/vendor"
+
+		# replace the copy of the source vendor dir (path gems etc.) with the vendored gems
+		rm -rf ./vendor
+		mv "$BUNDLERDIR/vendor" ./vendor || fatal
+		rm -rf "$BUNDLERDIR"
+
+		COMMITMSG="update vendored ruby gems with bundle cache for $VERSION (see $SDNAME in .gear/rules)"
+
+		if [ -s $RGD/.gear/predownloaded-postinstall-hook ] ; then
+		        info "Detected .gear/predownloaded-postinstall-hook, running it ..."
+			$RUNHOOK $RGD/.gear/predownloaded-postinstall-hook $MODE $VERSION
+		fi
+
+		# prebuilt binaries (in the gems too) are removed by strip_vendored_binaries below
+		KEEP_DIRS="$KEEP_DIRS vendor"
+	fi
+	#### end of bundler only part
 
 
 	#### pnpm only part
