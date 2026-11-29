@@ -803,14 +803,22 @@ bundler_vendor_gem_sources()
 			dir="$(dirname "$i")"
 			if [ -s "$WORKDIR/$name/$dir/Cargo.toml" ] ; then
 				# workspace (or package) root with its lock
-				manifests="$manifests $WORKDIR/$name/$dir/Cargo.toml"
+				case " $manifests " in
+					*" $WORKDIR/$name/$dir/Cargo.toml "*) ;;
+					*) manifests="$manifests $WORKDIR/$name/$dir/Cargo.toml" ;;
+				esac
 				continue
 			fi
 			# the lock is beside the gem root, the packages are in ext/*
 			for manifest in $(echo "$list" | grep -E '(^|/)Cargo\.toml$') ; do
 				[ "$dir" = "." ] || [ "${manifest#$dir/}" != "$manifest" ] || continue
-				cp "$WORKDIR/$name/$i" "$WORKDIR/$name/$(dirname "$manifest")/" || fatal
-				manifests="$manifests $WORKDIR/$name/$manifest"
+				# ext/*/Cargo.lock may already be a symlink to this lock (gitlab-glfm-markdown 0.0.31)
+				[ "$WORKDIR/$name/$i" -ef "$WORKDIR/$name/$(dirname "$manifest")/Cargo.lock" ] ||
+					cp "$WORKDIR/$name/$i" "$WORKDIR/$name/$(dirname "$manifest")/" || fatal
+				case " $manifests " in
+					*" $WORKDIR/$name/$manifest "*) ;;
+					*) manifests="$manifests $WORKDIR/$name/$manifest" ;;
+				esac
 			done
 		done
 
