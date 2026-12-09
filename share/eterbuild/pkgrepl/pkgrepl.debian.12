@@ -75,3 +75,6 @@ libwxGTK3.2|libwxgtk3.2-1
 libwxBase3.2|libwxbase3.2-1
 libwxbase3.0-0v5|libwxbase3.2-1
 libwxgtk3.0-gtk3-0v5|libwxgtk3.2-1
+
+# fluid-soundfont-gm gives /usr/share/sounds/sf2/default-GM.sf2 since Debian 12
+fluid-soundfont-gm|fluid-soundfont-gm
