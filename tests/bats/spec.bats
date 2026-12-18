@@ -239,3 +239,44 @@ EOF
     ! grep -q "^popd" "$tmpdir/test.spec"
     rm -rf "$tmpdir"
 }
+
+# --- set_version with %define major ---
+
+make_major_spec() {
+    cat > "$1/test.spec" <<EOF2
+%define major 11.22
+Name: test
+Version: %major.1
+Release: eter1
+EOF2
+}
+
+@test "set_version: major.minor with %define major" {
+    tmpdir=$(mktemp -d)
+    make_major_spec "$tmpdir"
+    set_version "$tmpdir/test.spec" 11.23.1
+    grep -qx '%define major 11.23' "$tmpdir/test.spec"
+    grep -qx 'Version: %major.1' "$tmpdir/test.spec"
+    rm -rf "$tmpdir"
+}
+
+@test "set_version: pre-release ~ stays in the major" {
+    tmpdir=$(mktemp -d)
+    make_major_spec "$tmpdir"
+    set_version "$tmpdir/test.spec" 12.0~rc1.1
+    grep -qx '%define major 12.0~rc1' "$tmpdir/test.spec"
+    grep -qx 'Version: %major.1' "$tmpdir/test.spec"
+    set_version "$tmpdir/test.spec" 12.0~rc1.2
+    grep -qx '%define major 12.0~rc1' "$tmpdir/test.spec"
+    grep -qx 'Version: %major.2' "$tmpdir/test.spec"
+    rm -rf "$tmpdir"
+}
+
+@test "set_version: major only" {
+    tmpdir=$(mktemp -d)
+    make_major_spec "$tmpdir"
+    set_version "$tmpdir/test.spec" 12.0~rc2
+    grep -qx '%define major 12.0~rc2' "$tmpdir/test.spec"
+    grep -qx 'Version: %major' "$tmpdir/test.spec"
+    rm -rf "$tmpdir"
+}
