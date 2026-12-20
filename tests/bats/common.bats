@@ -92,3 +92,15 @@ setup() {
     [ -r "$tmpfile" ]
     rm -f "$tmpfile"
 }
+
+@test "get_make_jobs: use the lower CPU or memory limit, with at least one job" {
+    echo '6.93 5.12 3.00 1/100 42' > "$BATS_TEST_TMPDIR/loadavg"
+    echo 'MemTotal: 41943040 kB' > "$BATS_TEST_TMPDIR/meminfo"
+    [ "$(get_make_jobs 30 "$BATS_TEST_TMPDIR")" = 1 ]
+    echo 'MemAvailable: 16777216 kB' >> "$BATS_TEST_TMPDIR/meminfo"
+    [ "$(get_make_jobs 30 "$BATS_TEST_TMPDIR")" = 10 ]
+    [ "$(get_make_jobs 12 "$BATS_TEST_TMPDIR")" = 6 ]
+    [ "$(get_make_jobs 4 "$BATS_TEST_TMPDIR")" = 1 ]
+    echo 'MemAvailable: 1048576 kB' >> "$BATS_TEST_TMPDIR/meminfo"
+    [ "$(get_make_jobs 30 "$BATS_TEST_TMPDIR")" = 1 ]
+}

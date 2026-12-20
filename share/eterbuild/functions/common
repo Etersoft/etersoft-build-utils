@@ -539,6 +539,22 @@ is_ssh_target()
 	rhas "$1" ":"
 }
 
+# Bound parallel jobs by idle CPU capacity and available RAM.
+# Reserve 15% of total RAM and estimate 1 GiB per job (meminfo uses KiB).
+get_make_jobs()
+{
+	LC_ALL=C awk -v cpus="$1" '
+		NR == 1             { jobs = cpus - int($1) }
+		$1 == "MemTotal:"   { total = $2 }
+		$1 == "MemAvailable:" { available = $2 }
+		END {
+			limit = int((available - total * 0.15) / 1048576)
+			if (jobs > limit) jobs = limit
+			print (total > 0 && jobs > 1 ? jobs : 1)
+		}
+	' "$2/loadavg" "$2/meminfo"
+}
+
 try_enable_ccache()
 {
 	if [ -n "$CCACHE_DISABLE" ] ; then
