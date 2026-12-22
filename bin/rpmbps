@@ -201,6 +201,16 @@ else
 		[ "$DISTRNAME" = "RockyLinux" ] && version_ge $DISTRVERSION 9 && subst "s|def_with ffmpeg|def_without ffmpeg|" $SPECNAME
 	fi
 
+	# RX Workspace on RedOS 8.0: no server (systemd 253 < 258, polkit, Plasma 5.27, no labwc),
+	# no smartcard (pcsc-lite 2.2.3 < 2.3.0); without LTO (the NVIDIA module does not build),
+	# and rpm has to accept the static rx-hwinfo without a build-id
+	if [ "$(basename $SPECNAME)" = "rx-workspace.spec" ] && [ "$DISTRNAME/$DISTRVERSION" = "RedOS/8.0" ] ; then
+		subst "s|^%def_enable server$|%def_disable server|" $SPECNAME
+		subst "s|^%def_enable smartcard$|%def_disable smartcard|" $SPECNAME
+		subst "1i%global _lto_cflags %nil" $SPECNAME
+		subst "1i%global _missing_build_ids_terminate_build 0" $SPECNAME
+	fi
+
 	# hack against very straight patch command
 	FIXPATCHFUZZ="%define _default_patch_fuzz 3"
 	# TODO: see install in Korinf, need concatenate
