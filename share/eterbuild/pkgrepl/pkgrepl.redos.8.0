@@ -29,3 +29,6 @@ pipewire-libs-devel|pipewire-devel
 libopus-devel|opus-devel
 rpm-macros-golang|go-rpm-macros
 rpm-build-golang|golang
+libx264-devel|x264-devel
+# pkgrepl.rpm maps xz to lzma (no such package here)
+xz|xz
