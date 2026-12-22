@@ -483,6 +483,8 @@ pulseaudio-daemon|pulseaudio
 libpcsclite|libpcsclite1
 
 # RX
+nxclipd-protocol-v1|nxclipd
+rpm-macros-systemd|systemd-rpm-macros
 iputils|iputils-ping
 
 nss_wrapper|libnss-wrapper
