@@ -31,6 +31,11 @@ RPMBUILD=rpmbuild
 # CHECKME: works only on ALT?
 if which rpm 2>/dev/null >/dev/null ; then
 RPMDIR=$(rpm --eval %_topdir) || fatal
+case "$RPMDIR" in
+	*%*)
+		fatal "%_topdir is not expanded: $RPMDIR. Check ~/.rpmmacros for macros unknown here (%homedir is ALT only, use %(echo \$HOME))."
+		;;
+esac
 [ "$HOME" != "/usr/src" ] && [ "$RPMDIR" = "/usr/src/RPM" ] && fatal "Please, set %_topdir in ~/.rpmmacros.
 "
 RPMTMPDIR=$(rpm --eval %_tmppath) || fatal
