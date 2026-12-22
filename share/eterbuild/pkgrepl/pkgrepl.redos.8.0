@@ -4,3 +4,28 @@
 postgresql-server-devel|postgresql-server-devel
 
 rpm-macros-systemd|systemd-rpm-macros
+
+# FFmpeg and VA-API are in RedOS 8.0 (one ffmpeg-devel for all libav* and libswscale),
+# do not drop them as the generic rpm and redos rules do
+libavcodec-devel|ffmpeg-devel
+libavformat-devel|ffmpeg-devel
+libavutil-devel|ffmpeg-devel
+libswscale-devel|ffmpeg-devel
+libva-devel|libva-devel
+
+# FFmpeg runtime of ALT Sisyphus (pkgrepl.redos.7.3 drops them, 7.3 has no FFmpeg)
+libavcodec63|ffmpeg-libs
+libavformat63|ffmpeg-libs
+libavutil61|ffmpeg-libs
+libavcodec62|ffmpeg-libs
+libavformat62|ffmpeg-libs
+libavutil60|ffmpeg-libs
+
+# RX Workspace build deps
+libgtk4-devel|gtk4-devel
+libjson-glib-devel|json-glib-devel
+libgio-devel|glib2-devel
+pipewire-libs-devel|pipewire-devel
+libopus-devel|opus-devel
+rpm-macros-golang|go-rpm-macros
+rpm-build-golang|golang
