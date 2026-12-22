@@ -46,7 +46,12 @@ uni_rpmbuild()
 		shift # skip spec name
 
 		local GEAR="gear -v"
-		$EPMCMD assure gear || fatal
+		if [ "$PKGVENDOR" = "alt" ] ; then
+			$EPMCMD assure gear || fatal
+		else
+			# gear is packaged only in ALT, do not try to install it here
+			which gear >/dev/null 2>&1 || fatal "gear is not found. Clone https://git.altlinux.org/gears/g/gear.git and https://git.altlinux.org/gears/l/libshell.git, run 'make gear-sh-functions' in gear and add both dirs to PATH."
+		fi
 
 		# FIXME: use spec name as project name
 		GEARRULES=$(get_gear_rules_by_spec "$SPECNAME")
