@@ -555,6 +555,63 @@ get_make_jobs()
 	' "$2/loadavg" "$2/meminfo"
 }
 
+# Check if we are already running in a jmake scope
+# $1 - cgroup file (/proc/self/cgroup by default)
+in_build_scope()
+{
+	grep -q '/jmake-[^/]*\.scope' "${1:-/proc/self/cgroup}" 2>/dev/null
+}
+
+# Check (without running the build) that a command can be started in own cgroup
+# and fill BUILD_SCOPE_CMD
+# $1 - cgroup file (/proc/self/cgroup by default)
+detect_build_scope()
+{
+	local opts
+	BUILD_SCOPE_CMD=()
+
+	[ -z "$JMAKE_NO_SCOPE" ] || return
+	[ -n "$XDG_RUNTIME_DIR$DBUS_SESSION_BUS_ADDRESS" ] || return
+	which systemd-run >/dev/null 2>/dev/null || return
+	in_build_scope "$1" && return 1
+
+	# systemd >= 254 can expand $VAR in arguments, older versions have no such option.
+	# OOMPolicy=continue: do not stop the whole build if the kernel kills one compiler.
+	for opts in "--expand-environment=no --property=OOMPolicy=continue" "" ; do
+		BUILD_SCOPE_CMD=(systemd-run --user --scope --quiet --collect --slice=build.slice
+			--description="jmake: $PWD" $opts)
+		[ "$(timeout 5 "${BUILD_SCOPE_CMD[@]}" printf %s '$$' </dev/null 2>/dev/null)" = '$$' ] && return
+	done
+
+	BUILD_SCOPE_CMD=()
+	return 1
+}
+
+# Run command in own cgroup, so systemd-oomd kills the build, not the whole user session.
+# Just run the command if it is not possible.
+run_in_build_scope()
+{
+	if ! detect_build_scope ; then
+		"$@"
+		return
+	fi
+
+	local unit="jmake-$$-$RANDOM.scope"
+	# The scope outlives a killed jmake (even with its session), so a watcher inside the scope
+	# stops it if jmake is gone before the command. exec keeps the PID to watch.
+	# systemd-run sets INVOCATION_ID, restore the original value.
+	"${BUILD_SCOPE_CMD[@]}" --unit="$unit" bash -c '
+		unit="$1" parent="$2" id="$3"
+		shift 3
+		( while kill -0 $$ ; do
+			kill -0 "$parent" || exec systemctl --user --no-block stop "$unit"
+			sleep 1
+		done </dev/null >/dev/null 2>&1 & )
+		if [ -n "$id" ] ; then export INVOCATION_ID="$id" ; else unset INVOCATION_ID ; fi
+		exec "$@"
+	' jmake "$unit" "$$" "$INVOCATION_ID" "$@"
+}
+
 try_enable_ccache()
 {
 	if [ -n "$CCACHE_DISABLE" ] ; then

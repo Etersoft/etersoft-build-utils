@@ -6,6 +6,8 @@
 if [ "$1" = "-h" ] || [ "$1" = "--help" ] ; then
 	echo "jmake - run make with ccache and automatic parallelism"
 	echo "Jobs depend on CPU load and available memory. Set NPROCS to override."
+	echo "The build runs in its own systemd user scope (build.slice) if possible."
+	echo "Set JMAKE_NO_SCOPE=1 to disable it."
 	exit 0
 fi
 
@@ -17,4 +19,5 @@ if [ -z "$NPROCS" ] ; then
 fi
 
 cd_to_realcwd
-docmd $NICE time -p make "-j$NPROCS" "$@"
+showcmd $NICE time -p make "-j$NPROCS" "$@"
+run_in_build_scope $NICE time -p make "-j$NPROCS" "$@"

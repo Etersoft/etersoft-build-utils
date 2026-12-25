@@ -124,7 +124,7 @@ hasher directory. A directory in use by a build is skipped, not waited for.
 
 | Command | Description |
 |---------|-------------|
-| `jmake` | Make with parallel build and ccache |
+| `jmake` | Make with parallel build and ccache, in its own systemd user scope if possible (`JMAKE_NO_SCOPE=1` disables it) |
 | `dmake` | Distributed make |
 
 ## Common Options
